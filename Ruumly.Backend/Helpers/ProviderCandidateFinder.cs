@@ -48,8 +48,22 @@ public static class ProviderCandidateFinder
             .Select(g => new { SupplierId = g.Key, Last = g.Max(x => x.SentAt) })
             .ToDictionaryAsync(x => x.SupplierId, x => x.Last, ct);
 
-        return BuildResponse(suppliers, locations, contacted, lead, search);
+        // WHERE the customer's town is — a different question from WHO we may
+        // ask, so it reads every row we hold, active or not. See BuildAnchor.
+        var places = await db.SupplierLocations
+            .AsNoTracking()
+            .Select(l => new PlacePoint(l.City, l.Lat, l.Lng, l.Supplier.Country))
+            .ToListAsync(ct);
+        places.AddRange(await db.Listings
+            .AsNoTracking()
+            .Select(l => new PlacePoint(l.City, l.Lat, l.Lng, l.Supplier.Country))
+            .ToListAsync(ct));
+
+        return BuildResponse(suppliers, locations, places, contacted, lead, search);
     }
+
+    /// <summary>A provider row reduced to the one thing the anchor needs from it: a place.</summary>
+    private sealed record PlacePoint(string? City, double Lat, double Lng, string? Country);
 
     internal static double HaversineKm(double lat1, double lng1, double lat2, double lng2)
     {
@@ -65,6 +79,7 @@ public static class ProviderCandidateFinder
     private static ProviderCandidateResponse BuildResponse(
         IReadOnlyList<Supplier> suppliers,
         IReadOnlyList<SupplierLocation> locations,
+        IReadOnlyList<PlacePoint> places,
         IReadOnlyDictionary<Guid, DateTime> contacted,
         DemandLead lead,
         ProviderCandidateSearch search)
@@ -80,17 +95,22 @@ public static class ProviderCandidateFinder
             .ToList();
 
         // The anchor answers "where IS this town?", which has nothing to do with
-        // what the customer wants done there — so it is built from EVERY active
-        // provider located in the town, not only the ones offering this service.
-        // Built from matching suppliers only, a town with no in-town provider of
-        // the requested service had no anchor at all, and with no anchor the
-        // nearby search keeps nothing at ANY radius: the 25 -> 50 -> 100 km ladder
-        // re-searched around nothing three times. That is how two Valga requests
-        // (2026-09-29 warehouse, 2026-10-19 van rental) reached zero providers
-        // while twelve van rentals sat within 100 km. Candidates are still drawn
-        // only from matchingSuppliers below; this widens where we look FROM,
-        // never who we ask.
-        var anchor = BuildAnchor(suppliers, locations, lead.City);
+        // what the customer wants done there — so it is built from EVERY row we
+        // hold in the town, not only the ones offering this service, and not only
+        // the active ones. Built from matching suppliers only, a town with no
+        // in-town provider of the requested service had no anchor at all, and
+        // with no anchor the nearby search keeps nothing at ANY radius: the
+        // 25 -> 50 -> 100 km ladder re-searched around nothing three times. That
+        // is how two Valga requests (2026-09-29 warehouse, 2026-10-19 van rental)
+        // reached zero providers while twelve van rentals sat within 100 km.
+        // Built from ACTIVE rows only, the same thing happened again once the
+        // 2026-11-13 clean-up switched off every Saldus row (no email): the
+        // 2026-12-10 Saldus → Priekule move could not be searched from Saldus at
+        // all, while an active mover sat 53 km away. A deactivated company's
+        // address is still a true fact about where the town is. Candidates are
+        // still drawn only from matchingSuppliers below; this widens where we
+        // look FROM, never who we ask.
+        var anchor = BuildAnchor(places, lead.City, lead.Language);
         var candidates = matchingSuppliers
             .Select(s => BuildCandidate(
                 s,
@@ -204,7 +224,12 @@ public static class ProviderCandidateFinder
             ValidCoordinate(primary?.Lat, primary?.Lng) ? primary!.Lat : null,
             ValidCoordinate(primary?.Lat, primary?.Lng) ? primary!.Lng : null,
             primary?.DistanceKm,
-            primary is not null && IsExactCity(primary.City, lead.City),
+            // "In town" passes every radius, so a name match alone is not enough
+            // once we know where the town is: Priekulė (LT, next to Klaipėda)
+            // folds to the same name as Priekule (LV), 100 km away. A row far
+            // from the anchor is a namesake, not a neighbour.
+            primary is not null && IsExactCity(primary.City, lead.City)
+                && (primary.DistanceKm is null || primary.DistanceKm <= SameTownKm),
             primaryListing?.Id,
             primaryListing?.Title,
             primaryListing?.PriceFrom,
@@ -252,27 +277,95 @@ public static class ProviderCandidateFinder
             _ => false,
         };
 
+    /// <summary>
+    /// How far from the anchor a row may sit and still count as IN the town.
+    /// Generous enough for Rīga's or Tallinn's spread, far short of the
+    /// ~100 km between the Baltic namesake towns.
+    /// </summary>
+    private const double SameTownKm = 30d;
+
     private static ProviderCandidateAnchorDto? BuildAnchor(
-        IReadOnlyList<Supplier> suppliers,
-        IReadOnlyList<SupplierLocation> locations,
-        string leadCity)
+        IReadOnlyList<PlacePoint> places,
+        string leadCity,
+        string? leadLanguage)
     {
-        var supplierIds = suppliers.Select(s => s.Id).ToHashSet();
-        var coordinates = locations
-            .Where(l => supplierIds.Contains(l.SupplierId) && IsExactCity(l.City, leadCity))
-            .Select(l => (Lat: (double?)l.Lat, Lng: (double?)l.Lng))
-            .Concat(suppliers.SelectMany(s => s.Listings)
-                .Where(l => l.IsActive && IsExactCity(l.City, leadCity))
-                .Select(l => (Lat: (double?)l.Lat, Lng: (double?)l.Lng)))
-            .Where(c => ValidCoordinate(c.Lat, c.Lng))
+        var inTown = places
+            .Where(p => ValidCoordinate(p.Lat, p.Lng) && IsExactCity(p.City, leadCity))
+            .ToList();
+        if (inTown.Count == 0) return null;
+
+        // CityMatcher folds diacritics on purpose (Riga = Rīga), which also
+        // folds two different towns into one: Priekule (LV) and Priekulė (LT,
+        // beside Klaipėda) are ~100 km apart. Averaged together they put the
+        // anchor in a field between them; left as they were, the 2026-12-10
+        // Saldus → Priekule move was searched from Lithuania and mailed three
+        // Klaipėda movers. One country's rows, never a blend.
+        var countries = inTown.Select(p => CountryKey(p.Country)).Distinct().ToList();
+        if (countries.Count > 1)
+        {
+            var country = PickCountry(inTown, countries, leadCity, leadLanguage);
+            inTown = inTown.Where(p => CountryKey(p.Country) == country).ToList();
+        }
+
+        return new ProviderCandidateAnchorDto(
+            inTown.Average(p => p.Lat),
+            inTown.Average(p => p.Lng));
+    }
+
+    /// <summary>
+    /// Which country's town the customer meant, when the name exists in more
+    /// than one. Strongest evidence first:
+    ///   1. A name typed WITH diacritics, spelled exactly like one country's
+    ///      rows — people drop marks they lack on their keyboard, they do not
+    ///      add marks that belong to another language.
+    ///   2. The language the customer wrote in (lv → LV, lt → LT, et → EE).
+    ///   3. A plain-letters name spelled exactly like one country's rows.
+    ///   4. Where we hold the most rows.
+    /// </summary>
+    private static string PickCountry(
+        IReadOnlyList<PlacePoint> inTown,
+        IReadOnlyList<string> countries,
+        string leadCity,
+        string? leadLanguage)
+    {
+        var typed = leadCity.Trim();
+        var spelledAsTyped = inTown
+            .Where(p => string.Equals(p.City?.Trim(), typed, StringComparison.OrdinalIgnoreCase))
+            .Select(p => CountryKey(p.Country))
+            .Distinct()
             .ToList();
 
-        return coordinates.Count == 0
-            ? null
-            : new ProviderCandidateAnchorDto(
-                coordinates.Average(c => c.Lat!.Value),
-                coordinates.Average(c => c.Lng!.Value));
+        if (HasDiacritics(typed) && spelledAsTyped.Count == 1)
+            return spelledAsTyped[0];
+
+        var byLanguage = (leadLanguage ?? "").Trim().ToLowerInvariant() switch
+        {
+            "lv" => "LV",
+            "lt" => "LT",
+            "et" => "EE",
+            _    => null,
+        };
+        if (byLanguage is not null && countries.Contains(byLanguage))
+            return byLanguage;
+
+        if (spelledAsTyped.Count == 1)
+            return spelledAsTyped[0];
+
+        return inTown
+            .GroupBy(p => CountryKey(p.Country))
+            .OrderByDescending(g => g.Count())
+            .ThenBy(g => g.Key, StringComparer.Ordinal)
+            .First().Key;
     }
+
+    private static string CountryKey(string? country) =>
+        (country ?? "").Trim().ToUpperInvariant();
+
+    private static bool HasDiacritics(string value) =>
+        value.Normalize(System.Text.NormalizationForm.FormD)
+            .Any(ch => System.Globalization.CharUnicodeInfo.GetUnicodeCategory(ch)
+                       == System.Globalization.UnicodeCategory.NonSpacingMark)
+        || value.IndexOfAny(['õ', 'Õ', 'ø', 'Ø', 'å', 'Å', 'æ', 'Æ', 'ß']) >= 0;
 
     private static bool MatchesQuery(CandidateRow candidate, string? query)
     {

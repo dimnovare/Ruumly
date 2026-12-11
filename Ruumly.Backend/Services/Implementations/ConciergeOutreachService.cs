@@ -506,10 +506,11 @@ public sealed class ConciergeOutreachService(
     /// persist the wrong request on the customer's own row — and for the
     /// destination anchor that would silently rewrite where they said they live.
     /// Carries only what the finder reads: the id (its already-contacted map),
-    /// the city being searched, and the category.
+    /// the city being searched, the category, and the customer's language —
+    /// which settles a town name two countries share (Priekule LV / Priekulė LT).
     /// </summary>
     private static DemandLead AsSearch(DemandLead lead, SearchAnchor anchor) =>
-        new() { Id = lead.Id, City = anchor.City, Category = anchor.Category };
+        new() { Id = lead.Id, City = anchor.City, Category = anchor.Category, Language = lead.Language };
 
     /// <summary>
     /// Flattens the per-anchor candidate lists into one, taking the best
